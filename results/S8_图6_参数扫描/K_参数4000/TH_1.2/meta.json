@@ -1,0 +1,18 @@
+{
+  "group": "K_参数4000",
+  "tag": "TH_1.2",
+  "steps": 4000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "cd6e22e",
+  "config_changes": {
+    "FUTURE_FLOW_LOCK_TH": "1.2f"
+  },
+  "env": {},
+  "exe_md5": "4962107222a6e1268e9ec2a75c6dd784",
+  "config_md5": "9ec03331262b15c5f8daebddf7dc581b",
+  "tasks": 2281,
+  "elapsed_s": 363,
+  "rc": 0,
+  "time": "2026-11-14T12:22:21"
+}

@@ -1,0 +1,18 @@
+{
+  "group": "Q_参数细扫",
+  "tag": "SP_4_b",
+  "steps": 8000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "8f35482",
+  "config_changes": {
+    "FUTURE_FLOW_LOCK_SPREAD": "4"
+  },
+  "env": {},
+  "exe_md5": "a507a474350b4a23c3625038465bfceb",
+  "config_md5": "8d3465526cdfdb3ee23d8329cb6bf02b",
+  "tasks": 3553,
+  "elapsed_s": 724,
+  "rc": 0,
+  "time": "2026-11-15T02:58:07"
+}

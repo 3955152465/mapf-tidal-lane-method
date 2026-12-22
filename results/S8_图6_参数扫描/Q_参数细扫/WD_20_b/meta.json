@@ -1,0 +1,18 @@
+{
+  "group": "Q_参数细扫",
+  "tag": "WD_20_b",
+  "steps": 8000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "8f35482",
+  "config_changes": {
+    "WIDTH_WIDE_THR": "20"
+  },
+  "env": {},
+  "exe_md5": "cbee1a3875591725ba466f814d27f745",
+  "config_md5": "121d8223de079a06c10f17b587c73fb5",
+  "tasks": 3748,
+  "elapsed_s": 722,
+  "rc": 0,
+  "time": "2026-11-15T04:12:05"
+}

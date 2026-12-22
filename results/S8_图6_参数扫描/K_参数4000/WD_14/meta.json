@@ -1,0 +1,18 @@
+{
+  "group": "K_参数4000",
+  "tag": "WD_14",
+  "steps": 4000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "cd6e22e",
+  "config_changes": {
+    "WIDTH_WIDE_THR": "14"
+  },
+  "env": {},
+  "exe_md5": "644f3ad9fe2b836860bf8b49250d976c",
+  "config_md5": "3f2df1340524ef331aac167d197ffaeb",
+  "tasks": 2177,
+  "elapsed_s": 363,
+  "rc": 0,
+  "time": "2026-11-14T14:16:43"
+}

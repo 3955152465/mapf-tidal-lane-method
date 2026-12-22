@@ -1,0 +1,7 @@
+*.o
+*.obj
+*.exe
+*.log
+build*/
+cb*/
+*.DS_Store

@@ -1,0 +1,18 @@
+{
+  "group": "Q_参数细扫",
+  "tag": "TH_08_b",
+  "steps": 8000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "8f35482",
+  "config_changes": {
+    "FUTURE_FLOW_LOCK_TH": "0.8f"
+  },
+  "env": {},
+  "exe_md5": "f2141bd4182d37775414d58b475e5dc7",
+  "config_md5": "ad639f2d5102793ad838d669944f55a7",
+  "tasks": 3670,
+  "elapsed_s": 718,
+  "rc": 0,
+  "time": "2026-11-15T00:05:22"
+}

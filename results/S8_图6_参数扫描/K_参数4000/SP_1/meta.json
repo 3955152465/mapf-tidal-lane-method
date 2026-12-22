@@ -1,0 +1,18 @@
+{
+  "group": "K_参数4000",
+  "tag": "SP_1",
+  "steps": 4000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "cd6e22e",
+  "config_changes": {
+    "FUTURE_FLOW_LOCK_SPREAD": "1"
+  },
+  "env": {},
+  "exe_md5": "28a77f0e4033d3918715690d576be9bb",
+  "config_md5": "963efb7e724e6e6b3750205073246ddb",
+  "tasks": 2128,
+  "elapsed_s": 363,
+  "rc": 0,
+  "time": "2026-11-14T13:00:13"
+}

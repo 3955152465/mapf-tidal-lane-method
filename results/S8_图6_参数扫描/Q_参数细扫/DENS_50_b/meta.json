@@ -1,0 +1,18 @@
+{
+  "group": "Q_参数细扫",
+  "tag": "DENS_50_b",
+  "steps": 8000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "8f35482",
+  "config_changes": {
+    "DENSITY_CAP_80": "50"
+  },
+  "env": {},
+  "exe_md5": "c79c18c379c09a7c026e0968f9c345a9",
+  "config_md5": "98705e73e829bd71475ce5a8ab0a2d33",
+  "tasks": 3559,
+  "elapsed_s": 724,
+  "rc": 0,
+  "time": "2026-11-15T04:36:48"
+}

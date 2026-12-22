@@ -1,0 +1,18 @@
+{
+  "group": "K_参数4000",
+  "tag": "RELAX_off",
+  "steps": 4000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "cd6e22e",
+  "config_changes": {
+    "USE_ACTIVE_RATIO_RELAX": "false"
+  },
+  "env": {},
+  "exe_md5": "724c054be411acb764de9cc96fc26e2e",
+  "config_md5": "021ea24a539c4386148775badd5ee63f",
+  "tasks": 2236,
+  "elapsed_s": 363,
+  "rc": 0,
+  "time": "2026-11-14T13:25:31"
+}

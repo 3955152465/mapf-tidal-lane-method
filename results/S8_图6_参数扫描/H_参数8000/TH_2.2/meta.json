@@ -1,0 +1,17 @@
+{
+  "group": "H_参数8000",
+  "tag": "TH_2.2",
+  "steps": 8000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "config_changes": {
+    "FUTURE_FLOW_LOCK_TH": "2.2f"
+  },
+  "env": {},
+  "exe_md5": "af37a9c207b45dc166f5af2ecf6b7ed1",
+  "config_md5": "62d75c733ac21166b607cde2b6bed9ce",
+  "tasks": 3140,
+  "elapsed_s": 732,
+  "rc": 0,
+  "time": "2026-11-14T11:04:55"
+}

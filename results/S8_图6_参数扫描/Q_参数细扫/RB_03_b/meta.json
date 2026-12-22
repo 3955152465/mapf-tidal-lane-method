@@ -1,0 +1,18 @@
+{
+  "group": "Q_参数细扫",
+  "tag": "RB_03_b",
+  "steps": 8000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "8f35482",
+  "config_changes": {
+    "ACTIVE_RATIO_BASELINE": "0.3f"
+  },
+  "env": {},
+  "exe_md5": "eab2b6cf36ecf0fb8f0f32fff4c9b947",
+  "config_md5": "d836b3ee10200f0986de49f8961415e0",
+  "tasks": 3584,
+  "elapsed_s": 723,
+  "rc": 0,
+  "time": "2026-11-15T06:40:34"
+}

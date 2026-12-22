@@ -1,0 +1,4 @@
+﻿track,n_teams,rank,team,final_score,orz_tasks,orz_norm,top_team,top_score,top_orz
+Scheduler,38,1,SmartPath,5.462,9915,0.4644,SmartPath,5.462,9915
+Execution,20,2,SmartPath,4.675,3217,0.1507,mygo,4.707,3349
+Combined,55,2,SmartPath,9.639,16055,0.7521,No Man's Sky,10.629,21348

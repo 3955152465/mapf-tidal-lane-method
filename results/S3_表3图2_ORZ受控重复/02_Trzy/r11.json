@@ -1,0 +1,12 @@
+{
+ "teamSize": 4000,
+ "version": "2026 LoRR",
+ "makespan": 40000,
+ "agentMaxCounter": 3,
+ "outputSegmentSize": 100,
+ "numTaskFinished": 9266,
+ "numScheduleErrors": 0,
+ "numEntryTimeouts": 0,
+ "actionModel": "MAPF_T",
+ "numPlannerErrors": 0
+}

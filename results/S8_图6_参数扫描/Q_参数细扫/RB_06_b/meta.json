@@ -1,0 +1,18 @@
+{
+  "group": "Q_参数细扫",
+  "tag": "RB_06_b",
+  "steps": 8000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "8f35482",
+  "config_changes": {
+    "ACTIVE_RATIO_BASELINE": "0.6f"
+  },
+  "env": {},
+  "exe_md5": "f0f9f284dae3f2d2773f1fb7744c8279",
+  "config_md5": "c55b7a03b9c3e8d8a11743c76f765dea",
+  "tasks": 3646,
+  "elapsed_s": 727,
+  "rc": 0,
+  "time": "2026-11-15T07:05:17"
+}

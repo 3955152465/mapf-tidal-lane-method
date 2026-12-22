@@ -1,0 +1,18 @@
+{
+  "group": "K_参数4000",
+  "tag": "WIDTH_off",
+  "steps": 4000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "cd6e22e",
+  "config_changes": {
+    "USE_MP_WIDTH": "0"
+  },
+  "env": {},
+  "exe_md5": "5625c3efb18e6ba6d43c30f51db93e6a",
+  "config_md5": "bb748a814c70303f087ee24ee49ef342",
+  "tasks": 2141,
+  "elapsed_s": 363,
+  "rc": 0,
+  "time": "2026-11-14T13:31:49"
+}

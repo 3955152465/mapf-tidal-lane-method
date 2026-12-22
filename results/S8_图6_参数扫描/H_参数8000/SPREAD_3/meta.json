@@ -1,0 +1,17 @@
+{
+  "group": "H_参数8000",
+  "tag": "SPREAD_3",
+  "steps": 8000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "config_changes": {
+    "FUTURE_FLOW_LOCK_SPREAD": "3"
+  },
+  "env": {},
+  "exe_md5": "78bfa7bd4efab809a8da61a230b0e921",
+  "config_md5": "6cd9e06146c5129ee5e9e2bc4981227c",
+  "tasks": 3348,
+  "elapsed_s": 729,
+  "rc": 0,
+  "time": "2026-11-14T11:30:39"
+}

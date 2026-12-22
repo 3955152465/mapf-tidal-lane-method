@@ -1,0 +1,885 @@
+// strategy_centerline.h — V3: zone-range + per-errand scoring
+#include "TaskScheduler.h"
+#include "scheduler.h"
+#include "const.h"
+#include "utils.h"
+#include "config.h"
+#include "centerline.h"
+#include "connection_exempt.h"
+#include "pibt_lock.h"
+#include "idle_cap.h"
+#include "corridor_log.h"
+#include <unordered_set>
+#include <unordered_map>
+#include <algorithm>
+#include <random>
+#include <vector>
+#include <cstdint>
+#include <chrono>
+#include <climits>
+#include <cmath>
+
+namespace strategy_centerline {
+
+static constexpr int ROUTE_THRESHOLD = 20;
+static constexpr float DIVISOR_TABLE[21] = {
+    1.0f, 1.1f, 1.2f, 1.3f, 1.4f,
+    1.5f, 1.6f, 1.7f, 1.8f, 1.9f,
+    2.0f, 2.1f, 2.2f, 2.3f, 2.4f,
+    2.5f, 2.6f, 2.7f, 2.8f, 2.9f,
+    3.0f
+};
+
+static SharedEnvironment* g_env = nullptr;
+static std::vector<int> g_parked_task;  // per-agent parked second errand task id, -1=none
+
+static inline int zid(int loc, int cols) { return (loc/cols/100)*100 + (loc%cols/100); }
+static inline int zh_dist(int z1, int z2) {
+    return std::abs(z1/100 - z2/100) + std::abs(z1%100 - z2%100);
+}
+
+static long g_rej_lock=0, g_rej_dens=0, g_rej_branch=0;
+static std::vector<std::array<int,2>> g_mp_dir_count;  // [main点][方向 0=正向 1=反向] 在途任务数
+
+void init(SharedEnvironment* env) {
+    g_env = env;
+    Centerline::init(env);
+    printf("CENTERLINE_SCHEDULER: agents=%d, map=%dx%d, zones=%zu, cells=%zu\n",
+           env->num_of_agents, env->cols, env->rows,
+           Centerline::g_zone_ranges.size(), Centerline::g_centerline_cells.size());
+    
+    CorridorLog::init();
+    CorridorLog::set_env(env);
+    static bool atexit_reg = false;
+    if (!atexit_reg) {
+        atexit_reg = true;
+        std::atexit([]() { CorridorLog::close(); });
+    }
+}
+
+// Per-errand base_score using zone→main range overlap
+static inline float base_score(int a_loc, int tid, int step, int start_idx = 0) {
+    (void)step;
+    auto it = g_env->task_pool.find(tid);
+    if (it == g_env->task_pool.end() || it->second.locations.empty())
+        return -1e9f;
+    if (!Centerline::g_ready) return 1.0f;
+    auto& locs = it->second.locations;
+
+    // === Future flow exemption: skip direction lock if no main point along path has high future flow ===
+    {
+        int a_m, a_b;
+        Centerline::project(a_loc, a_m, a_b);
+        if (a_m >= 0) {
+            bool exempt = true;
+            int prev_m = a_m;
+            for (auto& loc : locs) {
+                int tm, tb;
+                Centerline::project(loc, tm, tb);
+                if (tm < 0) continue;
+                int lo = std::min(prev_m, tm);
+                int hi = std::max(prev_m, tm);
+                for (int si = 0; si < Centerline::g_mp_count; si++) {
+                    int sm = Centerline::g_mp_main_dist[si];
+                    if (sm < 0) continue;
+                    if (sm < lo || sm > hi) continue;
+                    float ftotal = Centerline::g_mp_future_right[si] + Centerline::g_mp_future_left[si];
+                    float flow_th_ex = FUTURE_FLOW_LOCK_TH + Centerline::g_mp_width_bonus[si];
+#if USE_ACTIVE_RATIO_RELAX
+                    if (step >= ACTIVE_RELAX_DELAY_TICKS && Centerline::g_mp_density[si] < ACTIVE_RATIO_DENSITY_MAX) {
+                        float active = CenterlineAccess::active_ratio;
+                        if (active < ACTIVE_RATIO_BASELINE) {
+                            float factor = (ACTIVE_RATIO_BASELINE - active) / ACTIVE_RATIO_BASELINE;
+#if ACTIVE_RATIO_RELAX_EXP >= 2
+                            float _base = factor;
+                            for (int _e = 1; _e < ACTIVE_RATIO_RELAX_EXP; _e++) factor *= _base;
+#endif
+                            flow_th_ex += factor * (FUTURE_FLOW_TH_MAX - FUTURE_FLOW_LOCK_TH);
+                        }
+                    }
+#endif
+                    if (ftotal >= flow_th_ex) {
+                        exempt = false;
+                        break;
+                    }
+                }
+                if (!exempt) break;
+                prev_m = tm;
+            }
+            if (exempt) {
+                float total = 0;
+                int prev = a_loc;
+                for (auto& loc : locs) {
+                    int r1 = prev / g_env->cols, c1 = prev % g_env->cols;
+                    int r2 = loc / g_env->cols, c2 = loc % g_env->cols;
+                    float dist = std::sqrt((float)((c2-c1)*(c2-c1) + (r2-r1)*(r2-r1)));
+                    total += 1.0f / (dist + 1.0f);
+                    prev = loc;
+                }
+                return total;
+            }
+        }
+    }
+
+    // === Branch task check: ALL errands off-hot-main + obstacle-free line ===
+    {
+        bool is_branch = true;
+        int check_prev = a_loc;
+        int nzc = Centerline::g_n24c;
+        int max_z = (int)Centerline::g_zone_is_main.size();
+        for (size_t ei = (size_t)start_idx; ei < locs.size(); ei++) {
+            int loc = locs[ei];
+            int cols = g_env->cols;
+            int x1 = check_prev % cols, y1 = check_prev / cols;
+            int x2 = loc % cols, y2 = loc / cols;
+            // Start zone check
+            int z1 = (y1 / 24) * nzc + (x1 / 24);
+            if (z1 >= 0 && z1 < max_z) {
+                int d1 = Centerline::g_zone24_density[z1];
+                if (Centerline::g_zone_is_main[z1]) {
+                    if (d1 >= ZONE_HARD_CAP)
+                        { is_branch = false; break; }
+                } else {
+                    if (d1 >= 70) { is_branch = false; break; }
+                }
+            }
+            // End zone check
+            int z2 = (y2 / 24) * nzc + (x2 / 24);
+            if (z2 >= 0 && z2 < max_z) {
+                int d2 = Centerline::g_zone24_density[z2];
+                if (Centerline::g_zone_is_main[z2]) {
+                    if (d2 >= ZONE_HARD_CAP)
+                        { is_branch = false; break; }
+                } else {
+                    if (d2 >= 70) { is_branch = false; break; }
+                }
+            }
+            // Bresenham line-of-sight
+            int dx = abs(x2 - x1), sx = x1 < x2 ? 1 : -1;
+            int dy = -abs(y2 - y1), sy = y1 < y2 ? 1 : -1;
+            int err = dx + dy;
+            int cx = x1, cy = y1;
+            while (true) {
+                if (g_env->map[cy * cols + cx] != 0) { is_branch = false; break; }
+                if (cx == x2 && cy == y2) break;
+                int e2 = 2 * err;
+                if (e2 >= dy) { err += dy; cx += sx; }
+                if (e2 <= dx) { err += dx; cy += sy; }
+            }
+            if (!is_branch) break;
+            check_prev = loc;
+        }
+        
+        if (is_branch) {
+            // Branch task: distance scoring, only block at >= 70
+            float total = 0;
+            int prev = a_loc;
+            for (size_t ei = (size_t)start_idx; ei < locs.size(); ei++) {
+                int loc = locs[ei];
+                int r1 = prev / g_env->cols, c1 = prev % g_env->cols;
+                int r2 = locs[ei] / g_env->cols, c2 = locs[ei] % g_env->cols;
+                int z2 = (r2 / 24) * nzc + (c2 / 24);
+                if (z2 >= 0 && z2 < max_z && Centerline::g_zone24_density[z2] >= 70) {
+                    g_rej_branch++; return -1e9f;
+                }
+                float dist = std::sqrt((float)((c2-c1)*(c2-c1) + (r2-r1)*(r2-r1)));
+                total += 1.0f / (dist + 1.0f);
+                prev = locs[ei];
+            }
+            return total;
+        }
+
+        // === Escape exemption: compute only remaining errands ===
+        if (start_idx == 0) {
+            float esc_score = connection_exempt_score(a_loc, locs,
+                Centerline::g_zone24_density, Centerline::g_zone_is_main,
+                g_env->map, g_env->cols, nzc);
+            if (esc_score > 0) return esc_score;
+        } else {
+            std::vector<int> remaining(locs.begin() + start_idx, locs.end());
+            float esc_score = connection_exempt_score(a_loc, remaining,
+                Centerline::g_zone24_density, Centerline::g_zone_is_main,
+                g_env->map, g_env->cols, nzc);
+            if (esc_score > 0) return esc_score;
+        }
+    }
+
+    int a_m, a_b;
+    Centerline::project(a_loc, a_m, a_b);
+    if (a_m < 0) return 1.0f;
+
+    float total_score = 0;
+    int prev_m = a_m, prev_b = a_b;
+
+    for (size_t ei = (size_t)start_idx; ei < locs.size(); ei++) {
+        int tm, tb;
+        Centerline::project(locs[ei], tm, tb);
+        if (tm < 0) continue;
+
+        int lo = std::min(prev_m, tm);
+        int hi = std::max(prev_m, tm);
+        int intent = (tm > prev_m) ? +1 : -1;
+
+        // Zone overlap check + direction lock (any seg locked = whole task blocked)
+        int d_max_seg = 0;
+        float best_align = 1.0f;  // 1.0 = perfectly aligned, lower = against flow
+        // Direction lock based on 1D main point density
+        for (int si = 0; si < Centerline::g_mp_count; si++) {
+            int si_m = Centerline::g_mp_main_dist[si];
+            if (si_m < 0) continue;
+            if (si_m < lo) continue;
+            if (si_m > hi) continue;  // main point is within the path segment
+            int d = Centerline::g_mp_density[si];
+            if (Centerline::g_mp_lock_dir[si] != 0 && Centerline::g_mp_lock_dir[si] != intent) {
+                if (!USE_MDIR_CAP) { g_rej_lock++; return -1e9f; }
+                int di = (intent > 0) ? 0 : 1;
+                int used = (si < (int)g_mp_dir_count.size()) ? g_mp_dir_count[si][di] : 0;
+                if (used >= M_DIR_CAP) { g_rej_lock++; return -1e9f; }
+            }
+            if (USE_DENSITY_CAP_80 && d >= DENSITY_CAP_80) {
+                g_rej_dens++;
+                return -1e9f;
+            }
+            if (d > d_max_seg) d_max_seg = d;
+            // Future flow alignment: prefer tasks WITH predicted traffic
+            float fr = Centerline::g_mp_future_right[si];
+            float fl = Centerline::g_mp_future_left[si];
+            float total = fr + fl;
+            if (total >= 2.0f) {
+                float align = (intent > 0) ? (fr / total) : (fl / total);
+                if (align < best_align) best_align = align;
+            }
+        }
+
+#if USE_DIST_FIX
+        // 第一段是 agent→取货点：支路深处要先回主干（prev_b）再进任务支路（tb）
+        float seg_dist = (ei == (size_t)start_idx)
+                         ? (float)(std::abs(prev_m - tm) + prev_b + tb)
+                         : (float)(std::abs(prev_m - tm) + std::abs(prev_b - tb));
+#else
+        float seg_dist = (float)(std::abs(prev_m - tm) + std::abs(prev_b - tb));
+#endif
+
+        // Penalize task1->task2 segment less (agents already committed)
+        float seg_cost = (ei > (size_t)start_idx) ? (seg_dist * 0.3f + 1.0f) : (seg_dist + 1.0f);
+        float seg_score = 1.0f / seg_cost;
+        if (seg_cost > MAX_TASK_SEGMENT_DIST) {
+            float penalty = (float)MAX_TASK_SEGMENT_DIST / seg_cost;
+            seg_score *= penalty * penalty;  // quadratic penalty, never blocks completely
+        }
+
+        if (d_max_seg > ROUTE_THRESHOLD) {
+            int idx = (d_max_seg > 40) ? 40 : d_max_seg;
+            seg_score /= DIVISOR_TABLE[idx - ROUTE_THRESHOLD];
+        }
+        
+        // Future flow alignment: penalize tasks against predicted traffic
+        if (best_align < 0.7f) {
+            float pen = (0.7f - best_align) * 0.5f;  // align=0.7→0%, align=0.4→15%, align=0.0→35%
+            if (pen > 0.35f) pen = 0.35f;
+            seg_score *= (1.0f - pen);
+        }
+
+        total_score += seg_score;
+        prev_m = tm; prev_b = tb;
+    }
+
+    return total_score;
+}
+
+void pre_tick_updates(SharedEnvironment* env) {
+    Centerline::update_zone24_density(env);
+    Centerline::update_mp_density(env);
+    
+    // Compute active agent ratio (fraction of agents with tasks)
+    {
+        int active = 0;
+        for (int a = 0; a < env->num_of_agents; a++)
+            if (env->curr_task_schedule[a] >= 0) active++;
+        CenterlineAccess::active_ratio = (float)active / (float)env->num_of_agents;
+    }
+    
+#if USE_PAST_FLOW
+    // 已发生移动流量（反馈信号）：用上一步的实际位移累加到经过的 main 点
+    std::fill(Centerline::g_mp_past_right.begin(), Centerline::g_mp_past_right.end(), 0.0f);
+    std::fill(Centerline::g_mp_past_left.begin(),  Centerline::g_mp_past_left.end(),  0.0f);
+    if ((int)Centerline::g_agent_last_m.size() != env->num_of_agents)
+        Centerline::g_agent_last_m.assign(env->num_of_agents, -1);
+    for (int a = 0; a < env->num_of_agents; a++) {
+        int m, b;
+        Centerline::project(env->curr_states[a].location, m, b);
+        if (m < 0) { Centerline::g_agent_last_m[a] = -1; continue; }
+        int pm = Centerline::g_agent_last_m[a];
+        Centerline::g_agent_last_m[a] = m;
+        if (pm < 0 || pm == m) continue;
+        int lo = std::min(pm, m), hi = std::max(pm, m);
+        int d = (m > pm) ? +1 : -1;
+        for (int si = 0; si < Centerline::g_mp_count; si++) {
+            int sm = Centerline::g_mp_main_dist[si];
+            if (sm < lo || sm > hi) continue;
+            if (d > 0) Centerline::g_mp_past_right[si] += 1.0f;
+            else       Centerline::g_mp_past_left[si]  += 1.0f;
+        }
+    }
+#endif
+
+    // Compute future flow: agent pos→task path projection, distance-weighted
+    std::fill(Centerline::g_mp_future_right.begin(), Centerline::g_mp_future_right.end(), 0.0f);
+    std::fill(Centerline::g_mp_future_left.begin(), Centerline::g_mp_future_left.end(), 0.0f);
+    for (int a = 0; a < env->num_of_agents; a++) {
+        int tid = env->curr_task_schedule[a];
+        if (tid < 0) continue;
+        auto it = env->task_pool.find(tid);
+        if (it == env->task_pool.end() || it->second.locations.empty()) continue;
+        int a_loc = env->curr_states[a].location;
+        if (a_loc < 0) continue;
+        int m_curr = -1, b_curr;
+        Centerline::project(a_loc, m_curr, b_curr);
+        if (m_curr < 0) continue;
+        int prev_m = m_curr;
+        for (int loc : it->second.locations) {
+            int tm, tb;
+            Centerline::project(loc, tm, tb);
+            if (tm < 0) continue;
+            int lo = std::min(prev_m, tm);
+            int hi = std::max(prev_m, tm);
+            int dir = (tm > prev_m) ? 1 : -1;
+            for (int si = 0; si < Centerline::g_mp_count; si++) {
+                int sm = Centerline::g_mp_main_dist[si];
+                if (sm < lo || sm > hi) continue;
+                if ((dir > 0 && sm <= m_curr) || (dir < 0 && sm >= m_curr)) continue;
+                float d_main = (float)std::abs(sm - m_curr);
+                float adj_branch = (float)(b_curr > FUTURE_FLOW_BRANCH_OFFSET ? b_curr - FUTURE_FLOW_BRANCH_OFFSET : 0);
+                float d_branch = FUTURE_FLOW_BRANCH_PENALTY * adj_branch;
+                float w = 1.0f / (1.0f + d_main + d_branch);
+                if (dir > 0) Centerline::g_mp_future_right[si] += w;
+                else Centerline::g_mp_future_left[si] += w;
+            }
+            prev_m = tm;
+        }
+    }
+    
+    // Future flow from idle agents going to spawn (dummy goal)
+    for (int a = 0; a < env->num_of_agents; a++) {
+        int tid = env->curr_task_schedule[a];
+        if (tid >= 0) continue;  // skip agents with tasks (already handled above)
+        int a_loc = env->curr_states[a].location;
+        if (a_loc < 0) continue;
+        int spawn_loc = env->start_states.at(a).location;
+        if (spawn_loc < 0 || spawn_loc == a_loc) continue;  // already at spawn
+        int m_curr, b_curr;
+        Centerline::project(a_loc, m_curr, b_curr);
+        if (m_curr < 0) continue;
+        int tm, tb;
+        Centerline::project(spawn_loc, tm, tb);
+        if (tm < 0) continue;
+        int lo = std::min(m_curr, tm);
+        int hi = std::max(m_curr, tm);
+        int dir = (tm > m_curr) ? 1 : -1;
+        for (int si = 0; si < Centerline::g_mp_count; si++) {
+            int sm = Centerline::g_mp_main_dist[si];
+            if (sm < lo || sm > hi) continue;
+            if ((dir > 0 && sm <= m_curr) || (dir < 0 && sm >= m_curr)) continue;
+            float d_main = (float)std::abs(sm - m_curr);
+            float adj_branch = (float)(b_curr > FUTURE_FLOW_BRANCH_OFFSET ? b_curr - FUTURE_FLOW_BRANCH_OFFSET : 0);
+            float d_branch = FUTURE_FLOW_BRANCH_PENALTY * adj_branch;
+            float w = 1.0f / (1.0f + d_main + d_branch);
+            if (dir > 0)
+                Centerline::g_mp_future_right[si] += w;
+            else
+                Centerline::g_mp_future_left[si] += w;
+        }
+    }
+    
+    Centerline::compute_future_direction();
+    Centerline::update_mp_direction(env);
+
+#if USE_FLOW_DUMP
+    // 逐 tick dump 窗口 main 点的内部流量/阈值/锁（演示验证用）
+    {
+        static FILE* ffd = nullptr;
+        if (!ffd) { ffd = std::fopen(FLOW_DUMP_PATH, "w"); if (ffd) std::fprintf(ffd, "tick,si,m,loc,fright,fleft,density,active_ratio,theta,lock\n"); }
+        if (ffd) {
+            const float act = CenterlineAccess::active_ratio;
+            for (int si = 0; si < Centerline::g_mp_count; si++) {
+                const int md = Centerline::g_mp_main_dist[si];
+                if (md < FLOW_DUMP_M_LO || md > FLOW_DUMP_M_HI) continue;
+                const float fr = Centerline::g_mp_future_right[si], fl = Centerline::g_mp_future_left[si];
+                // 复算 θ（与 update_mp_direction 相同公式）
+                float th = FUTURE_FLOW_LOCK_TH + Centerline::g_mp_width_bonus[si];
+                if (env->curr_timestep >= ACTIVE_RELAX_DELAY_TICKS && Centerline::g_mp_density[si] < ACTIVE_RATIO_DENSITY_MAX) {
+                    const float actv = CenterlineAccess::active_ratio;
+                    if (actv < ACTIVE_RATIO_BASELINE)
+                        th += ((ACTIVE_RATIO_BASELINE - actv) / ACTIVE_RATIO_BASELINE) * (FUTURE_FLOW_TH_MAX - FUTURE_FLOW_LOCK_TH);
+                }
+                std::fprintf(ffd, "%d,%d,%d,%d,%.4f,%.4f,%d,%.4f,%.4f,%d\n",
+                    env->system_timestep, si, md,
+                    (Centerline::g_mp_loc.size() > (size_t)si ? Centerline::g_mp_loc[si] : -1),
+                    fr, fl,
+                    (Centerline::g_mp_density.size() > (size_t)si ? Centerline::g_mp_density[si] : -1),
+                    act, th, Centerline::g_mp_lock_dir[si]);
+            }
+        }
+    }
+#endif
+    
+    // Sync centerline data to shared pointers for PIBT wall-hugging
+    CenterlineAccess::g_branch_dist = &Centerline::g_branch_dist;
+    CenterlineAccess::g_main_dist = &Centerline::g_main_dist;
+    CenterlineAccess::g_zone_is_main = &Centerline::g_zone_is_main;
+    CenterlineAccess::g_mp_loc = &Centerline::g_mp_loc;
+    CenterlineAccess::g_mp_main_dist = &Centerline::g_mp_main_dist;
+    CenterlineAccess::g_mp_count = Centerline::g_mp_count;
+    CenterlineAccess::g_n24c = Centerline::g_n24c;
+    CenterlineAccess::g_n24r = Centerline::g_n24r;
+    
+    CorridorLog::log_tick(env);
+}
+
+void plan(int limit, SharedEnvironment* env, std::vector<int>& proposed_schedule) {
+    // FIX: 每周期重置方向锁（论文 §4.3：新一轮调度从零重建）
+    std::fill(Centerline::g_mp_lock_dir.begin(), Centerline::g_mp_lock_dir.end(), 0);
+    if ((int)g_mp_dir_count.size() != Centerline::g_mp_count)
+        g_mp_dir_count.assign(Centerline::g_mp_count, {0, 0});
+    else
+        for (auto& v : g_mp_dir_count) { v[0] = 0; v[1] = 0; }
+
+    auto t0 = std::chrono::steady_clock::now();
+    pre_tick_updates(env);
+
+#if USE_EMERGE_LOG
+    // ===== 涌现日志：方向锁的"隧道"形态 =====
+    // 每行：tick, 方向串（+ / - / 0，对应 201 个 main 点）, 最长同向连续长度, 锁定点数
+    {
+        static FILE* fp = nullptr;
+        static int last_tick = -1;
+        int cur_tick = env->system_timestep;
+        if (!fp) { fp = std::fopen(EMERGE_LOG_PATH, "w"); if (fp) std::fprintf(fp, "tick,directions,max_run,locked_count\n"); }
+        if (fp && (last_tick < 0 || cur_tick - last_tick >= EMERGE_LOG_INTERVAL)) {
+            last_tick = cur_tick;
+            std::string dirs; dirs.reserve(Centerline::g_mp_count);
+            int max_run = 0, cur_run = 0, cur_dir = 0, locked = 0;
+            for (int si = 0; si < Centerline::g_mp_count; ++si) {
+                int d = Centerline::g_mp_lock_dir[si];
+                dirs += (d > 0 ? '+' : (d < 0 ? '-' : '0'));
+                if (d != 0) {
+                    locked++;
+                    if (d == cur_dir) cur_run++;
+                    else { cur_run = 1; cur_dir = d; }
+                    if (cur_run > max_run) max_run = cur_run;
+                } else { cur_run = 0; cur_dir = 0; }
+            }
+            std::fprintf(fp, "%d,%s,%d,%d\n", cur_tick, dirs.c_str(), max_run, locked);
+            std::fflush(fp);
+        }
+    }
+#endif
+
+    auto t_pre = std::chrono::steady_clock::now();
+
+    // Init parked task tracking
+    if ((int)g_parked_task.size() != env->num_of_agents)
+        g_parked_task.assign(env->num_of_agents, -1);
+    // Sync parked tasks to PIBT shared state
+    for (int a = 0; a < env->num_of_agents && a < PIBT_Lock::MAX_AGENTS; a++)
+        PIBT_Lock::g_parked_task[a] = g_parked_task[a];
+    // Reset PIBT block flags
+    for (int a = 0; a < env->num_of_agents && a < PIBT_Lock::MAX_AGENTS; a++)
+        PIBT_Lock::g_agent_blocked[a] = 0;
+
+    TimePoint endtime = t0 + std::chrono::milliseconds(limit);
+    int cols = env->cols;
+    static int s_step = 0;
+    int step = s_step++;
+
+    std::vector<int> free_agents;
+    std::unordered_set<int> free_tasks;
+
+    for (int a = 0; a < env->num_of_agents; a++) {
+        if (env->curr_task_schedule[a] < 0) free_agents.push_back(a);
+    }
+
+    std::unordered_set<int> assigned_tasks;
+    for (int a = 0; a < env->num_of_agents; a++) {
+        int cur = env->curr_task_schedule[a];
+        if (cur >= 0) assigned_tasks.insert(cur);
+    }
+
+    for (int tid : env->new_tasks) free_tasks.insert(tid);
+    for (auto& kv : env->task_pool) {
+        int tid = kv.first;
+        if (!assigned_tasks.count(tid))
+            free_tasks.insert(tid);
+    }
+
+    // Phase 1: Continue multi-errand tasks
+    for (auto it = free_agents.begin(); it != free_agents.end(); ) {
+        int a = *it;
+        int cur = env->curr_task_schedule[a];
+        
+        // Check parked second errand first
+        int parked = (a < (int)g_parked_task.size()) ? g_parked_task[a] : -1;
+        if (parked >= 0) {
+            int a_loc = env->curr_states[a].location;
+            float bs = base_score(a_loc, parked, env->curr_timestep, 2);
+            if (bs > 0) {
+                proposed_schedule[a] = parked;
+                g_parked_task[a] = -1;  // clear park
+                free_tasks.erase(parked);
+                it = free_agents.erase(it);
+            } else {
+                proposed_schedule[a] = -1;
+                if (USE_HOT_ZONE_EXEMPT && is_hot_zone_exempt(a_loc, env)) {
+                    PIBT_Lock::g_agent_blocked[a] = 0; // ????:??
+                } else {
+                    PIBT_Lock::g_agent_blocked[a] = 1; // ???:???
+                }
+                ++it;
+            }
+            continue;
+        }
+        
+        if (cur >= 0 && env->task_pool.count(cur) &&
+            env->task_pool[cur].locations.size() > 1) {
+            proposed_schedule[a] = cur;
+            free_tasks.erase(cur);
+            it = free_agents.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (free_agents.empty()) return;
+
+    // Phase 2: Greedy assignment
+    const int n_zones_all = Centerline::g_n24c * Centerline::g_n24r;
+    std::vector<std::vector<int>> tasks_by_zone(n_zones_all > 0 ? n_zones_all : 1);
+    int phase2_assigned = 0;
+    int n_nocand = 0, n_idlerej = 0;
+#if USE_TASK_PREFILTER
+    // 任务级方向预筛：剔除"内部路径方向与锁冲突"的任务（Yu prefilter 的化简版）
+    {
+        std::unordered_set<int> bad;
+        for (int tid : free_tasks) {
+            auto tit = env->task_pool.find(tid);
+            if (tit == env->task_pool.end() || tit->second.locations.size() < 2) continue;
+            const auto& locs = tit->second.locations;
+            int pm, pb; Centerline::project(locs[0], pm, pb);
+            if (pm < 0) continue;
+            for (size_t ei = 1; ei < locs.size(); ei++) {
+                int tm, tb; Centerline::project(locs[ei], tm, tb);
+                if (tm < 0) continue;
+                int intent = (tm > pm) ? +1 : -1;
+                int lo = std::min(pm, tm), hi = std::max(pm, tm);
+                for (int si = 0; si < Centerline::g_mp_count; si++) {
+                    int sm = Centerline::g_mp_main_dist[si];
+                    if (sm < lo || sm > hi) continue;
+                    if (Centerline::g_mp_lock_dir[si] != 0 && Centerline::g_mp_lock_dir[si] != intent) {
+                        bad.insert(tid); break;
+                    }
+                }
+                if (bad.count(tid)) break;
+                pm = tm;
+            }
+        }
+        for (int tid : bad) free_tasks.erase(tid);
+    }
+#endif
+
+    if (!free_agents.empty() && !free_tasks.empty() && std::chrono::steady_clock::now() <= endtime) {
+        for (int tid : free_tasks) {
+            if (env->task_pool.count(tid) && !env->task_pool[tid].locations.empty())
+                { int z = zid(env->task_pool[tid].locations[0], cols); if (z >= 0 && z < (int)tasks_by_zone.size()) tasks_by_zone[z].push_back(tid); }
+        }
+
+        // ===== m-window index: free tasks sorted by pickup mileage (no heap) =====
+        std::vector<std::pair<int,int>> m_list;   // (m_pickup, tid)
+        m_list.reserve(free_tasks.size());
+        for (int tid : free_tasks) {
+            auto it = env->task_pool.find(tid);
+            if (it == env->task_pool.end() || it->second.locations.empty()) continue;
+            int m1, b1;
+            Centerline::project(it->second.locations[0], m1, b1);
+            if (m1 < 0) continue;
+            m_list.emplace_back(m1, tid);
+        }
+        std::sort(m_list.begin(), m_list.end());
+        std::vector<int> m_keys;
+        m_keys.reserve(m_list.size());
+        for (auto& kv : m_list) m_keys.push_back(kv.first);
+
+        // ===== Idle cap: 8-bucket uniform capacity control =====
+        int idle_budgets[IDLE_NUM_BUCKETS] = {0};
+        if (USE_IDLE_CAP) {
+            IdleCap::compute_budgets(env, idle_budgets);
+            std::shuffle(free_agents.begin(), free_agents.end(),
+                         std::mt19937((unsigned)(step * 2654435761u) ^ 0x9E3779B9u));
+        }
+
+        // ===== Garbage pile: defer bottom 15%% of free tasks by internal distance =====
+        std::unordered_set<int> deferred_tasks;
+        if ((int)free_tasks.size() > 10) {
+            std::vector<int> sorted_free(free_tasks.begin(), free_tasks.end());
+            std::unordered_map<int, int> task_internal_dist;
+            for (int tid : free_tasks) {
+                auto it = env->task_pool.find(tid);
+                if (it == env->task_pool.end() || it->second.locations.size() < 2) {
+                    task_internal_dist[tid] = 0; continue;
+                }
+                int m1, b1, m2, b2;
+                Centerline::project(it->second.locations[0], m1, b1);
+                Centerline::project(it->second.locations[1], m2, b2);
+                task_internal_dist[tid] = (m1 >= 0 && m2 >= 0) ?
+                    std::abs(m1 - m2) + std::abs(b1 - b2) : 99999;
+            }
+            std::sort(sorted_free.begin(), sorted_free.end(), [&](int a, int b) {
+                return task_internal_dist[a] < task_internal_dist[b];
+            });
+            int deferred_cnt = std::max(1, (int)(sorted_free.size() * GARBAGE_TASK_RATIO));
+            for (int i = (int)sorted_free.size() - deferred_cnt; i < (int)sorted_free.size(); i++)
+                deferred_tasks.insert(sorted_free[i]);
+        }
+
+        std::unordered_set<int> done_tasks;
+        for (int a : free_agents) {
+            if (proposed_schedule[a] >= 0) continue;
+
+            int a_loc = env->curr_states[a].location;
+            int a_zone = zid(a_loc, cols);
+
+            // ===== Idle cap: check bucket budget =====
+            if (USE_IDLE_CAP) {
+                int b = IdleCap::get_bucket(env, a);
+                if (idle_budgets[b] <= 0) {
+                    proposed_schedule[a] = -1;
+                    n_idlerej++;
+                    continue;
+                }
+            }
+
+            int best_tid = -1;
+            float best_score = -1e9f;
+
+            // Same zone (skip garbage if possible, fallback otherwise)
+            if (a_zone >= 0 && a_zone < (int)tasks_by_zone.size() && !tasks_by_zone[a_zone].empty()) {
+                auto sz = std::make_pair(a_zone, &tasks_by_zone[a_zone]);
+                float best_fallback = -1e9f; int fallback_tid = -1;
+                for (int tid : *sz.second) {
+                    if (done_tasks.count(tid)) continue;
+                    float bs = base_score(a_loc, tid, step);
+                    if (bs > best_score) {
+                        if (!deferred_tasks.count(tid)) {
+                            best_score = bs; best_tid = tid;
+                        } else if (bs > best_fallback) {
+                            best_fallback = bs; fallback_tid = tid;
+                        }
+                    }
+                }
+                if (best_tid < 0 && fallback_tid >= 0) {
+                    best_tid = fallback_tid; best_score = best_fallback;
+                }
+            }
+
+            // Adjacent zones
+            if (best_tid < 0) {
+                float best_fallback = -1e9f; int fallback_tid = -1;
+                for (int z2 = 0; z2 < (int)tasks_by_zone.size(); ++z2) {
+                    if (z2 == a_zone || tasks_by_zone[z2].empty() || zh_dist(a_zone, z2) > ZONE_SEARCH_RADIUS) continue;
+                    int checked = 0;
+                    for (int tid : tasks_by_zone[z2]) {
+                        if (done_tasks.count(tid)) continue;
+                        if (checked++ >= 20) break;
+                        float bs = base_score(a_loc, tid, step);
+                        if (bs > best_score) {
+                            if (!deferred_tasks.count(tid)) {
+                                best_score = bs; best_tid = tid;
+                            } else if (bs > best_fallback) {
+                                best_fallback = bs; fallback_tid = tid;
+                            }
+                        }
+                    }
+                }
+                if (best_tid < 0 && fallback_tid >= 0) {
+                    best_tid = fallback_tid; best_score = best_fallback;
+                }
+            }
+
+#if USE_WINDOW_FALLBACK
+            // ===== m-window fallback: 沿主干最近的 K 个任务（排序 + 二分，不用堆） =====
+            if (best_tid < 0 && !m_keys.empty()) {
+                int m_loc, b_loc;
+                Centerline::project(a_loc, m_loc, b_loc);
+                if (m_loc >= 0) {
+                    int pos = (int)(std::lower_bound(m_keys.begin(), m_keys.end(), m_loc) - m_keys.begin());
+                    int lo = std::max(0, pos - M_WINDOW_K);
+                    int hi = std::min((int)m_list.size(), pos + M_WINDOW_K);
+                    float best_fb = -1e9f; int fb_tid = -1;
+#if USE_TWO_STAGE
+                    // 两级筛选：先按里程差取最近的 TWO_STAGE_TOPK 个，只对它们算完整分
+                    int cand[TWO_STAGE_TOPK]; float cd[TWO_STAGE_TOPK];
+                    for (int k = 0; k < TWO_STAGE_TOPK; ++k) { cand[k] = -1; cd[k] = 1e18f; }
+                    for (int i = lo; i < hi; ++i) {
+                        int tid0 = m_list[i].second;
+                        if (done_tasks.count(tid0)) continue;
+                        float d = (float)std::abs(m_list[i].first - m_loc);
+                        for (int k = 0; k < TWO_STAGE_TOPK; ++k) {
+                            if (d < cd[k]) {
+                                for (int j = TWO_STAGE_TOPK - 1; j > k; --j) { cd[j] = cd[j-1]; cand[j] = cand[j-1]; }
+                                cd[k] = d; cand[k] = tid0;
+                                break;
+                            }
+                        }
+                    }
+                    for (int k = 0; k < TWO_STAGE_TOPK; ++k) {
+                        if (cand[k] < 0) continue;
+                        float bs = base_score(a_loc, cand[k], step);
+                        if (bs > best_fb) { best_fb = bs; fb_tid = cand[k]; }
+                    }
+#else
+                    for (int i = lo; i < hi; ++i) {
+                        int tid = m_list[i].second;
+                        if (done_tasks.count(tid)) continue;
+                        float bs = base_score(a_loc, tid, step);
+                        if (bs > best_fb) { best_fb = bs; fb_tid = tid; }
+                    }
+#endif
+                    if (fb_tid >= 0) { best_tid = fb_tid; best_score = best_fb; }
+                }
+            }
+
+#endif
+            // ===== 锁逃逸：所有候选被方向锁拒时，按最近任务放行（无堆，纯窗口） =====
+            if (best_tid < 0 && USE_LOCK_ESCAPE && !m_keys.empty()) {
+                int m_loc, b_loc;
+                Centerline::project(a_loc, m_loc, b_loc);
+                if (m_loc >= 0) {
+                    int pos = (int)(std::lower_bound(m_keys.begin(), m_keys.end(), m_loc) - m_keys.begin());
+                    int lo = std::max(0, pos - M_WINDOW_K), hi = std::min((int)m_list.size(), pos + M_WINDOW_K);
+                    float best_esc = -1e9f; int esc_tid = -1;
+                    for (int i = lo; i < hi; ++i) {
+                        int tid = m_list[i].second;
+                        if (done_tasks.count(tid)) continue;
+                        float s_esc = -std::abs(m_list[i].first - m_loc);
+                        if (s_esc > best_esc) { best_esc = s_esc; esc_tid = tid; }
+                    }
+                    if (esc_tid >= 0) { best_tid = esc_tid; best_score = best_esc; }
+                }
+            }
+
+            if (best_tid >= 0) {
+                proposed_schedule[a] = best_tid;
+                // Per-assignment future flow update (feeds next tick's lock computation)
+                {
+                    int m_c, b_c;
+                    Centerline::project(env->curr_states[a].location, m_c, b_c);
+                    if (m_c >= 0) {
+                        auto tsk = env->task_pool.find(best_tid);
+                        if (tsk != env->task_pool.end() && !tsk->second.locations.empty()) {
+                            int prv = m_c;
+                            for (int loc : tsk->second.locations) {
+                                int tm2, tb2;
+                                Centerline::project(loc, tm2, tb2);
+                                if (tm2 < 0) continue;
+                                int lo2 = (prv < tm2) ? prv : tm2;
+                                int hi2 = (prv > tm2) ? prv : tm2;
+                                int dir2 = (tm2 > prv) ? 1 : -1;
+                                for (int si = 0; si < Centerline::g_mp_count; si++) {
+                                    int sm2 = Centerline::g_mp_main_dist[si];
+                                    if (sm2 < lo2 || sm2 > hi2) continue;
+                                    if ((dir2 > 0 && sm2 <= m_c) || (dir2 < 0 && sm2 >= m_c)) continue;
+                                    float d_main = (float)((sm2 > m_c) ? (sm2 - m_c) : (m_c - sm2));
+                                    float adj_branch = (float)(b_c > FUTURE_FLOW_BRANCH_OFFSET ? b_c - FUTURE_FLOW_BRANCH_OFFSET : 0);
+                                    float d_branch = FUTURE_FLOW_BRANCH_PENALTY * adj_branch;
+                                    float w = 1.0f / (1.0f + d_main + d_branch);
+                                    if (dir2 > 0)
+                                        Centerline::g_mp_future_right[si] += w;
+                                    else
+                                        Centerline::g_mp_future_left[si] += w;
+                                    if (si < (int)g_mp_dir_count.size()) {
+                                        if (dir2 > 0) g_mp_dir_count[si][0]++;
+                                        else          g_mp_dir_count[si][1]++;
+                                    }
+                                    // Instant lock: recompute lock_dir right after adding flow
+                                    float ftotal = Centerline::g_mp_future_right[si] + Centerline::g_mp_future_left[si];
+                                    float flow_th_inst = FUTURE_FLOW_LOCK_TH + Centerline::g_mp_width_bonus[si];
+#if USE_ACTIVE_RATIO_RELAX
+                                    if (step >= ACTIVE_RELAX_DELAY_TICKS && Centerline::g_mp_density[si] < ACTIVE_RATIO_DENSITY_MAX) {
+                                        float active = CenterlineAccess::active_ratio;
+                                        if (active < ACTIVE_RATIO_BASELINE) {
+                                            float factor = (ACTIVE_RATIO_BASELINE - active) / ACTIVE_RATIO_BASELINE;
+#if ACTIVE_RATIO_RELAX_EXP >= 2
+                                            float _base = factor;
+                                            for (int _e = 1; _e < ACTIVE_RATIO_RELAX_EXP; _e++) factor *= _base;
+#endif
+                                            flow_th_inst += factor * (FUTURE_FLOW_TH_MAX - FUTURE_FLOW_LOCK_TH);
+                                        }
+                                    }
+#endif
+                                    if (ftotal >= flow_th_inst) {
+                                        int ndir = (Centerline::g_mp_future_right[si] > Centerline::g_mp_future_left[si]) ? +1 : -1;
+                                        for (int d = -FUTURE_FLOW_LOCK_SPREAD; d <= FUTURE_FLOW_LOCK_SPREAD; d++) {
+                                            int ni = si + d;
+                                            if (ni >= 0 && ni < Centerline::g_mp_count)
+                                                Centerline::g_mp_lock_dir[ni] = ndir;
+                                        }
+                                    }
+                                }
+                                prv = tm2;
+                            }
+                        }
+                    }
+                }
+                // Park second errand for multi-location tasks
+                auto tit = env->task_pool.find(best_tid);
+                if (tit != env->task_pool.end()) {
+                    if (tit->second.locations.size() > 2)
+                        g_parked_task[a] = best_tid;
+                    else
+                        g_parked_task[a] = -1;  // clear stale park
+                }
+                done_tasks.insert(best_tid);
+                phase2_assigned++;
+                if (USE_IDLE_CAP) {
+                    int b = IdleCap::get_bucket(env, a);
+                    idle_budgets[b]--;
+                }
+            } else {
+                proposed_schedule[a] = -1;
+                n_nocand++;
+            }
+        }
+    }
+
+    for (int a : free_agents) {
+        if (proposed_schedule[a] < 0) proposed_schedule[a] = -1;
+    }
+    
+    // ===== diag: 派单瓶颈（每 200 步一行，stderr） =====
+#if USE_DIAG
+    if (step % 200 == 0) {
+        std::fprintf(stderr, "[diag] step=%d freeA=%d freeT=%d assigned=%d idlerej=%d nocand=%d\n",
+                     step, (int)free_agents.size(), (int)free_tasks.size(),
+                     phase2_assigned, n_idlerej, n_nocand);
+        std::fprintf(stderr, "[diag2] rej_lock=%ld rej_dens=%ld rej_branch=%ld\n", g_rej_lock, g_rej_dens, g_rej_branch);
+    }
+#endif
+
+    // Timeout detection
+    static int timeout_counter = 0;
+    if (std::chrono::steady_clock::now() > endtime) {
+        timeout_counter++;
+        if (timeout_counter % 10 == 1) {
+            printf("[SCHEDULE TIMEOUT #%d] step=%d, free_agents=%zu, phase2_assigned=%d\n",
+                   timeout_counter, step, free_agents.size(), phase2_assigned);
+        }
+    }
+    
+
+}
+
+} // namespace strategy_centerline
+
+
+
+
+

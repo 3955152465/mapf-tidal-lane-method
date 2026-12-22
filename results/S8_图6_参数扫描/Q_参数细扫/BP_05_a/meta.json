@@ -1,0 +1,18 @@
+{
+  "group": "Q_参数细扫",
+  "tag": "BP_05_a",
+  "steps": 8000,
+  "seed": 0,
+  "instance": "paper_full.json",
+  "code_rev": "8f35482",
+  "config_changes": {
+    "FUTURE_FLOW_BRANCH_PENALTY": "0.5f"
+  },
+  "env": {},
+  "exe_md5": "d8a323f3710a11f3f5519812a368dd3c",
+  "config_md5": "3c88bc8d941a870f20057c76f07461f4",
+  "tasks": 3163,
+  "elapsed_s": 723,
+  "rc": 0,
+  "time": "2026-11-15T05:38:43"
+}
